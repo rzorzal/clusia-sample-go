@@ -1,0 +1,7 @@
+/shortener
+*.test
+*.out
+coverage.*
+.env
+.env.*
+.DS_Store
