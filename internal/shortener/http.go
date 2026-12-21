@@ -17,12 +17,13 @@ var slugPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{3,32}$`)
 // Server is the HTTP API of the shortener.
 type Server struct {
 	store *Store
+	index linkIndex
 	mux   *http.ServeMux
 }
 
 // NewServer returns the API for store.
 func NewServer(store *Store) *Server {
-	s := &Server{store: store, mux: http.NewServeMux()}
+	s := &Server{store: store, index: newLinkIndex(), mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("POST /links", s.createLink)
 	s.mux.HandleFunc("GET /links/{slug}", s.getLink)
@@ -59,6 +60,24 @@ func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "slug must be 3-32 letters, digits, '-' or '_'")
 		return
 	}
+	key, err := normalizeURL(req.URL)
+	if err != nil {
+		log.Printf("normalize %q: %v", req.URL, err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	// Without a custom slug, a URL that was already shortened gets its
+	// existing link back instead of a new one.
+	if req.Slug == "" {
+		if link, ok := s.existingLink(key); ok {
+			s.index.remember(key, link.Slug)
+			w.Header().Set("Location", "/links/"+link.Slug)
+			writeJSON(w, http.StatusOK, link)
+			return
+		}
+	}
+
 	link, err := s.store.Create(req.URL, req.Slug)
 	switch {
 	case errors.Is(err, ErrSlugTaken):
@@ -69,8 +88,17 @@ func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	s.index.remember(key, link.Slug)
 	w.Header().Set("Location", "/links/"+link.Slug)
 	writeJSON(w, http.StatusCreated, link)
+}
+
+func (s *Server) existingLink(key string) (Link, bool) {
+	slug, ok := s.index.lookup(key)
+	if !ok {
+		return Link{}, false
+	}
+	return s.store.Get(slug)
 }
 
 func (s *Server) getLink(w http.ResponseWriter, r *http.Request) {
